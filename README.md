@@ -1,12 +1,10 @@
 # Way Too Many Blocks
 
-A native LeviLauncher mod that adds **740 blocks** to Minecraft Bedrock 1.26.x on ARM64 devices. The module registers blocks, items, recipes, textures, names, walls and loot at runtime — no separate resource/behavior pack installation is required.
+A native LeviLauncher mod that adds **638 blocks** to Minecraft Bedrock 1.26.x on ARM64 devices. The module registers blocks, items, recipes, textures, names, walls and loot at runtime — no separate resource/behavior pack installation is required.
 
 ## 1.4.0 highlights
 
-- 390 full blocks
-- 105 stairs
-- 98 slabs (+98 hidden double slabs)
+- **638 blocks total**
 - **49 native walls**
 - **521 recipes**, including 49 wall recipes
 - Native wall geometry with 3D inventory icons, connecting arms, correct textures, hardness/tool stats and survival drops

@@ -2,7 +2,7 @@
 
 ## 1.4.0
 
-- **740 total blocks** shipped: 390 full blocks, 105 stairs, 98 slabs, 98 double slabs and 49 native walls.
+- **638 total blocks**, including 49 native walls.
 - **Added 49 new walls** with native wall geometry, 3D wall inventory icons, connecting arms, correct wall textures, proper hardness/tool stats and survival drops.
 - **Added 49 wall recipes**; the mod now ships **521 recipes** in total.
 - Fixed wall rendering and culling: no x-ray holes, no hollow side faces and no full-cube wall icons.
