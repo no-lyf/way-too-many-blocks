@@ -1,0 +1,13 @@
+{
+  "type": "preload-native",
+  "name": "Way Too Many Blocks",
+  "author": "no_lyf",
+  "version": "1.4.0",
+  "entry": "libfinal_mod.so",
+  "minecraft_versions": [
+    "1.26.*",
+    "1.26.6*"
+  ],
+  "overwrite_files": [],
+  "overwrite_folders": []
+}

@@ -1,0 +1,5 @@
+.release_build/
+dist/
+src/build_id.h
+*.o
+!third_party/shadowhook/arm64/sh_glue.o

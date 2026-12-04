@@ -1,0 +1,62 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build WayTooManyBlocks 1.4.0
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Android NDK r28c
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/android-ndk-r28c
+          key: android-ndk-r28c-linux-x86_64
+
+      - name: Install Android NDK r28c
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 3 -o "$RUNNER_TEMP/ndk.zip" \
+            https://dl.google.com/android/repository/android-ndk-r28c-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/ndk.zip"
+
+      - name: Export NDK
+        run: echo "NDK=$RUNNER_TEMP/android-ndk-r28c" >> "$GITHUB_ENV"
+
+      - name: Build clean release
+        run: bash build_release.sh
+
+      - name: Upload levipack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WayTooManyBlocks-1.4.0
+          path: |
+            dist/WayTooManyBlocks-1.4.0-arm64-v8a.levipack
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Way Too Many Blocks 1.4.0
+          tag_name: ${{ github.ref_name }}
+          body_path: CHANGELOG.md
+          files: |
+            dist/WayTooManyBlocks-1.4.0-arm64-v8a.levipack
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true

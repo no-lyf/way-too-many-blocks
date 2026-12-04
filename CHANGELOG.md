@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.0
+
+- **740 total blocks** shipped: 390 full blocks, 105 stairs, 98 slabs, 98 double slabs and 49 native walls.
+- **Added 49 new walls** with native wall geometry, 3D wall inventory icons, connecting arms, correct wall textures, proper hardness/tool stats and survival drops.
+- **Added 49 wall recipes**; the mod now ships **521 recipes** in total.
+- Fixed wall rendering and culling: no x-ray holes, no hollow side faces and no full-cube wall icons.
+- Fixed wall hardness, pickaxe/shovel tool behaviour and wall loot-table binding.
+- Removed the five mushroom/fungus colony wall experiments; they are not part of this release.
+- **Way Too Many Blocks source release**: clean source, vendored build dependencies and a release-only GitHub Actions workflow are included.
+
 ## 1.1.0
 
 - Startup: native hook targets for the verified game build are now resolved from cached, validated offsets instead of scanning the game library on every launch. Signature scanning remains as a fallback for other builds.
