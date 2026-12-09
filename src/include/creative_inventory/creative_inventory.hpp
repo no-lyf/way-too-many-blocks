@@ -17,7 +17,9 @@ inline constexpr std::uint32_t kApiVersionPatch = 0;
 namespace layout::mcbe_1_26_50_4 {
 
 // Exact Android arm64-v8a layouts verified against the supplied
-// Minecraft Bedrock 1.26.52.3, 1.26.60.4 and 1.26.62.1 libminecraftpe.so.
+// Minecraft Bedrock 1.26.52.3, 1.26.60.4, 1.26.62.1, 1.26.66.1 and
+// 1.26.70.03 libminecraftpe.so (layouts unchanged in 1.26.70; only the
+// getFullItemName ABI changed to by-value return, handled in the .cpp).
 inline constexpr std::size_t kItemInstanceSize = 0x80;
 inline constexpr std::size_t kCreativeItemEntrySize = 0xB0;
 inline constexpr std::size_t kCreativeRegistryItemsBeginOffset = 0x18;

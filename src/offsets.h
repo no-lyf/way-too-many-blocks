@@ -1,6 +1,11 @@
 #pragma once
 #include <cstdint>
 // libminecraftpe.so 1.26.66.1 arm64, SHA 6c7b409d...cb8c77f
+// libminecraftpe.so 1.26.70.03 arm64, SHA fc77221fb2e704544b3a8c6d5ac3a3c817fe78243c3e20f489d1b150d9ac5179
+// (build-id c49cfa3e05869104c8915406b8865945b9d9c8a7). The 1.26.70 build moved
+// most functions and grew HashedString from 0x28 to 0x30 bytes; per-build
+// runtime variables in FinalMod.cpp select the right values by GNU build-id.
+// The constants below remain the 1.26.66 defaults.
 namespace off {
 constexpr uintptr_t JNI_ONLOAD      = 0x889c410;
 constexpr uintptr_t REGISTER_BLOCK  = 0x989ef20; // void*(reg, HashedString*, int* id, Material*)
@@ -110,4 +115,11 @@ constexpr uintptr_t SHAPED_RECIPE_VTABLE_HI = 0x13d72000; // vtable family range
 constexpr uintptr_t ITEMINSTANCE_VTABLE     = 0x13d93fb0; // ItemInstance vtable@+0
 constexpr uintptr_t DATA_REL_RO_LO          = 0x1368b520; // .data.rel.ro start (Item* guard)
 constexpr uintptr_t DATA_REL_RO_HI          = 0x13f958f8; // .data.rel.ro end   (Item* guard)
+// ---- 1.26.70 data addresses (verified against libminecraftpe.so 1.26.70.03) ----
+constexpr uintptr_t SHAPED_RECIPE_VTABLE_1270    = 0x13e5c5b8;
+constexpr uintptr_t SHAPED_RECIPE_VTABLE_LO_1270 = 0x13e5c000;
+constexpr uintptr_t SHAPED_RECIPE_VTABLE_HI_1270 = 0x13e5d000;
+constexpr uintptr_t ITEMINSTANCE_VTABLE_1270     = 0x13e74bf0;
+constexpr uintptr_t DATA_REL_RO_LO_1270          = 0x138714c0; // .data.rel.ro start
+constexpr uintptr_t DATA_REL_RO_HI_1270          = 0x140f8540; // .data.rel.ro end (section end)
 }

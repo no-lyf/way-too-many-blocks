@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.1
+
+- **Minecraft 1.26.70 support added; 1.26.66 support retained.** Both builds are
+  selected at runtime by GNU build-id (1.26.66 `e96ddd68…`, 1.26.70
+  `c49cfa3e…`), each with its own verified cached-RVA table, data addresses
+  (vtables, BlockGraphics vector, wall State objects, loot vtable) and struct
+  offsets. Other 1.26.x builds still fall back to the original signature scan.
+- 1.26.70 changed `HashedString` from 0x28 to 0x30 bytes (hash@0, string@8,
+  variant tag@32, lastMatch@40), shifting BlockLegacy/Item fields. The mod now
+  builds 1.26.70 hashed strings locally (game string `__init` + the same
+  FNV-1 hash) and reads the wall flag byte from the vanilla wall block.
+- Creative-inventory signatures regenerated for 1.26.70; `getFullItemName`
+  changed to a by-value return there and is wrapped behind the existing
+  reference-returning binding.
+- Recipe crafting-tag entries grew from 0x28 to 0x30 bytes on 1.26.70; the
+  deep-copy stride follows the build.
+
 ## 1.4.0
 
 - **638 total blocks**, including 49 native walls.

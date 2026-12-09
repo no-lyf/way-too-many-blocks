@@ -37,6 +37,8 @@
 #include <signal.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <sys/syscall.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -310,11 +312,27 @@ static void installCrashLogger(){
 }
 
 // GNU build-id read straight from the loaded module's PT_NOTE (no file I/O).
-// Only the exact verified build-id is allowed to use the cached RVA table.
+// Only the exact verified build-ids are allowed to use the cached RVA tables.
 static uint8_t gBuildId[20]={0}; static bool gBuildIdOk=false;
 static constexpr uint8_t kVerifiedBuildId[20]={
     0xe9,0x6d,0xdd,0x68,0x54,0x18,0x14,0x92,0x3c,0x35,
-    0x46,0x0f,0x8b,0x99,0xf2,0x7a,0x66,0xc5,0x12,0x32};  // e96ddd68541814923c35460f8b99f27a66c51232
+    0x46,0x0f,0x8b,0x99,0xf2,0x7a,0x66,0xc5,0x12,0x32};  // 1.26.66: e96ddd68541814923c35460f8b99f27a66c51232
+static constexpr uint8_t kVerifiedBuildId70[20]={
+    0xc4,0x9c,0xfa,0x3e,0x05,0x86,0x91,0x04,0xc8,0x91,
+    0x54,0x06,0xb8,0x86,0x59,0x45,0xb9,0xd9,0xc8,0xa7};  // 1.26.70: c49cfa3e05869104c8915406b8865945b9d9c8a7
+// Game build selector: 0 = unknown/other 1.26.x (signature scan), 1 = 1.26.66, 2 = 1.26.70.
+static int gGameBuildCache=-1;
+static int currentGameBuild(){
+    if(gGameBuildCache<0){
+        if(gBuildIdOk && std::memcmp(gBuildId,kVerifiedBuildId,20)==0) gGameBuildCache=1;
+        else if(gBuildIdOk && std::memcmp(gBuildId,kVerifiedBuildId70,20)==0) gGameBuildCache=2;
+        else gGameBuildCache=0;
+    }
+    return gGameBuildCache;
+}
+static bool buildIdIsVerified70(){
+    return gBuildIdOk && std::memcmp(gBuildId,kVerifiedBuildId70,20)==0;
+}
 static int find_build_id(struct dl_phdr_info* i,size_t,void*){
     const char* n=i->dlpi_name?i->dlpi_name:"";
     if(!strstr(n,"libminecraftpe.so")) return 0;
@@ -542,7 +560,47 @@ static uintptr_t pRegisterBlock=0,pBlockItemCtor=0,pBlockTypeCtor=0,pMaterialGet
                  pJsonParseCStr=0,pJsonParseStr=0,pScreenCreator=0,pStrAssign=0,
                  pAssetOpen=0,pAssetRead=0,pAssetLen=0,pAssetLen64=0,pAssetSeek64=0,pAssetClose=0,
                  pSetCreativeCategory=0,pDescCtor=0,pTagCopy=0,pItemGetBlock=0,pBlockErrSink=0,pBlockLookup=0,pAssignLootByName=0,pGetCreativeCategory=0,pFilteredSetItem=0,pWallBlockCtor=0,pBlockGraphicsInit=0,
-                 pAddState=0,pSetWallOpaque=0,pSetWallFlag135=0,pBlockGraphicsApply=0,pBlockGraphicsFinalize=0;
+                 pAddState=0,pSetWallOpaque=0,pSetWallFlag135=0,pBlockGraphicsApply=0,pBlockGraphicsFinalize=0,
+                 pAssetOpenFd64=0;
+// ---- per-build data/layout variables (defaults are the 1.26.66 values;
+// ---- resolveNativeBackend() overrides them for 1.26.70) -------------------
+static uintptr_t gShapedRecipeVtable=off::SHAPED_RECIPE_VTABLE;
+static uintptr_t gShapedRecipeVtableLo=off::SHAPED_RECIPE_VTABLE_LO;
+static uintptr_t gShapedRecipeVtableHi=off::SHAPED_RECIPE_VTABLE_HI;
+static uintptr_t gItemInstanceVtable=off::ITEMINSTANCE_VTABLE;
+static uintptr_t gDataRelRoLo=off::DATA_REL_RO_LO;
+static uintptr_t gDataRelRoHi=off::DATA_REL_RO_HI;
+static uintptr_t gBlockGraphicsVec=0x14094fd8ULL;   // std::vector<BlockGraphics*> global (RVA from gBase)
+static uintptr_t gLootPathVtable=0x137e44e8ULL;    // EmptyLootPath vtable (RVA from gBase)
+static uintptr_t gWallHSNameOff=0xc8;              // BlockLegacy name HashedString offset
+static uintptr_t gWallHS2Off=0xe8;                 // second name HashedString offset
+static uintptr_t gWallFlagByteOff=0x135;           // BlockLegacy wall flag byte
+static uintptr_t gTransparentOff1=0x132, gTransparentOff2=0x136, gTransparencyOff3=0x150;
+static uintptr_t gItemBlockPtrOff=0x138;           // Item -> BlockLegacy* field
+static size_t    gItemAllocSize=0x1d0;             // BlockItem object allocation (66: 0x1d0)
+static size_t    gCraftingTagStride=0x28;          // recipe crafting-tag entry size
+static uintptr_t gHardCtorRva=0x10e97830ULL, gBlastCtorRva=0x10e974d4ULL;
+static uintptr_t gAddCompRva=0x10926a48ULL, gAddTagRva=0x10927990ULL, gHS2CopyRva=0x134ef038ULL;
+// 1.26.70 HashedString (0x30 bytes: hash@0, std::string@8, variant tag@32=0,
+// lastMatch@40=0) has no suitable standalone copy ctor matching the 1.26.66
+// (out, const std::string&) ABI used by this mod (the game ctor inlines /
+// moves). Build it locally with the game's own string __init (pStringInit,
+// resolved from the 1.26.70 cache) plus the same FNV-1 hash the game uses
+// (verified in the 1.26.70 HS move-ctor at 0x136272dc).
+static void localHashedCtor70(void* out,const std::string& s){
+    unsigned char* o=(unsigned char*)out;
+    std::memset(o,0,0x30);
+    using CslStringInitFnT=void(*)(void*,const char*,size_t);
+    if(pStringInit) ((CslStringInitFnT)pStringInit)(o+8,s.data(),s.size());
+    uint64_t h=0;
+    if(!s.empty()){
+        h=0xcbf29ce484222325ULL;
+        const unsigned char* d=(const unsigned char*)s.data();
+        for(size_t i=0;i<s.size();i++) h=(h*0x100000001b3ULL)^d[i];
+    }
+    std::memcpy(o,&h,8);
+}
+static void* localHashedGetStr70(void* hs){ return (char*)hs+8; }
 // ---- v1.4.0 WALL DIAGNOSTIC CAPTURE (MOD_WALL_DIAG only) ---------------
 #ifdef MOD_WALL_DIAG
 static FILE* gWallDiagFile=nullptr;
@@ -613,7 +671,9 @@ static thread_local bool gInWallCtor=false;
 // cobblestone_wall setup at 0x9820514..0x9820560):
 //   wall_post_bit 0x14205ea8   north 0x14205f00   east 0x14205f58
 //   south         0x14205fb0   west  0x14206008
-static const uintptr_t kWallStateRvas[5]={0x14205ea8ULL,0x14205f00ULL,0x14205f58ULL,0x14205fb0ULL,0x14206008ULL};
+static uintptr_t kWallStateRvas[5]={0x14205ea8ULL,0x14205f00ULL,0x14205f58ULL,0x14205fb0ULL,0x14206008ULL};
+// 1.26.70 wall states (spacing 0x60; taken from the ADRP+ADD sites in the
+// vanilla wall setups inside the giant registration function at 0x8702dd4).
 using AddStateFn=void(*)(void*,const void*);
 using OneBoolFn=void(*)(void*,int);
 using OneArgFn=void(*)(void*);
@@ -637,7 +697,7 @@ static double gSigScanMs=0.0; static bool gSigFromCache=false;
 // every value is match+adj and was checked to be an exact .eh_frame FDE start
 // or a JUMP_SLOT PLT). Used ONLY when the in-memory build-id matches exactly.
 struct CachedRva { uintptr_t* dst; uintptr_t rva; };
-static const CachedRva kCachedRvas[]={
+static const CachedRva kCachedRvas12666[]={
     {&pRegisterBlock,0x0989f0c0},{&pBlockTypeCtor,0x10921bc0},
     {&pWallBlockCtor,0x10fb46dc},
     {&pBlockGraphicsInit,0x0ab05cd0},
@@ -670,10 +730,70 @@ static const CachedRva kCachedRvas[]={
     {&pBlockGraphicsApply,0x0ab0728c},
     {&pBlockGraphicsFinalize,0x0ab10358},
 };
+// Verified target RVAs for 1.26.70 (build-id c49cfa3e...). Every function
+// address was located in libminecraftpe.so 1.26.70.03 by signature matching,
+// .eh_frame FDE analysis, BL call-graph alignment against the 1.26.66
+// originals and string/vtable cross-references (see CHANGELOG 1.4.1).
+// pHashedCtor/pHashedGetStr entries are 0: on this build they are satisfied
+// by the local HS48 implementations above. pBlockErrSink (diagnostics only)
+// has no verified 1.26.70 equivalent and stays 0.
+static const CachedRva kCachedRvas1270[]={
+    {&pRegisterBlock,0x0884c49c},{&pBlockTypeCtor,0x1028d4bc},
+    {&pWallBlockCtor,0x108b97f4},
+    {&pBlockGraphicsInit,0x09fda12c},
+    {&pBlockItemCtor,0x1005fab8},{&pMaterialGet,0x10b38188},
+    {&pHashedCtor,0},{&pHashedGetStr,0},
+    {&pRegisterItemWrapper,0x0fcc9328},{&pItemGetId,0x0ffc65d4},
+    {&pI18nGet,0x0c3aebd0},{&pI18nGetParams,0x0c3af648},
+    {&pBuildDescName,0x0ffce298},{&pBlockLegacyDesc,0x10291838},
+    {&pAddShapedWrapper,0x0fd70524},{&pAddShapedRecipe,0x0fd6f1dc},
+    {&pBlocksLoader,0x09fde22c},{&pTerrainLoader,0x0c6cb1dc},
+    {&pJsonParseCStr,0x07aadcc4},{&pJsonParseStr,0x07aad944},
+    {&pAssetOpen,0x13848e20},{&pAssetRead,0x13848e40},
+    {&pAssetLen,0x13848e30},{&pAssetLen64,0x1384abf0},
+    {&pAssetSeek64,0x1384ac20},{&pAssetClose,0x1384ac10},{&pAssetOpenFd64,0x1384ac00},
+    {&pStrAssign,0x13816220},{&pScreenCreator,0x07d905b4},
+    {&pNetIdNext,0x0fd3d504},{&pAddRecipe,0x0fd72ac8},
+    {&pSetCreativeCategory,0x0ffcaed4},{&pDescCtor,0x0ffdfa38},
+    {&pTagCopy,0x13627174},{&pItemInstCtor,0x0ffe2640},
+    {&pItemInstCopy,0x0ffe2a58},{&pItemInstInit,0x0ffe7d24},
+    {&pCreativeAddItem,0x1004e29c},{&pCreativeGroupCtor,0x0fd24d18},
+    {&pCreativeFinalize,0x0fcbbfa0},{&pShapedRecipeCtor,0x0fd3a754},
+    {&pStringInit,0x07ba4b88},{&pBlockGraphicsGet,0x09fd9da0},
+    {&pItemGetBlock,0x1028eba8},{&pBlockErrSink,0},
+    {&pAssignLootByName,0x07fa7024},
+    {&pGetCreativeCategory,0x0fcbbc08},
+    {&pFilteredSetItem,0x0fa36cdc},
+    {&pBlockLookup,0x1060fcfc},
+    {&pAddState,0x10291afc},{&pSetWallOpaque,0x102925f0},{&pSetWallFlag135,0x1029238c},
+    {&pBlockGraphicsApply,0x09fdbafc},
+    {&pBlockGraphicsFinalize,0x09fe4da4},
+};
 
-static uintptr_t cachedRvaFor(uintptr_t* dst){
-    for(const auto& c:kCachedRvas) if(c.dst==dst) return c.rva;
+static uintptr_t cachedRvaFor(uintptr_t* dst,const CachedRva* tbl,size_t cnt){
+    for(size_t i=0;i<cnt;i++) if(tbl[i].dst==dst) return tbl[i].rva;
     return 0;
+}
+// Apply the 1.26.70 layout/data overrides (all other builds keep the
+// 1.26.66 defaults initialised above).
+static void applyBuild1270Data(){
+    gShapedRecipeVtable=off::SHAPED_RECIPE_VTABLE_1270;
+    gShapedRecipeVtableLo=off::SHAPED_RECIPE_VTABLE_LO_1270;
+    gShapedRecipeVtableHi=off::SHAPED_RECIPE_VTABLE_HI_1270;
+    gItemInstanceVtable=off::ITEMINSTANCE_VTABLE_1270;
+    gDataRelRoLo=off::DATA_REL_RO_LO_1270;
+    gDataRelRoHi=off::DATA_REL_RO_HI_1270;
+    gBlockGraphicsVec=0x141938b0ULL;
+    gLootPathVtable=0x139c9a00ULL;
+    gWallHSNameOff=0xd0; gWallHS2Off=0xf8; gWallFlagByteOff=0x145;
+    gTransparentOff1=0x142; gTransparentOff2=0x146; gTransparencyOff3=0x160;
+    gItemBlockPtrOff=0x148; gItemAllocSize=0x300;
+    gCraftingTagStride=0x30;
+    gHardCtorRva=0xd9fd3acULL; gBlastCtorRva=0xd9fd3b0ULL;
+    gAddCompRva=0x1029262cULL; gAddTagRva=0x102935b0ULL; gHS2CopyRva=0x13627174ULL;
+    kWallStateRvas[0]=0x1430abc0ULL; kWallStateRvas[1]=0x1430ac20ULL;
+    kWallStateRvas[2]=0x1430ac80ULL; kWallStateRvas[3]=0x1430ace0ULL;
+    kWallStateRvas[4]=0x1430ad40ULL;
 }
 static void resolveNativeBackend(){
     // All signatures are generated at EXACT function entry (adj 0) by
@@ -806,15 +926,32 @@ static void resolveNativeBackend(){
     };
     struct timespec t0{},t1{};
     clock_gettime(CLOCK_MONOTONIC,&t0);
-    if(buildIdIsVerified()){
+    const int gb=currentGameBuild();
+    if(gb==2) applyBuild1270Data();
+    if(gb==1 || gb==2){
         // EXACT verified build: zero scans, zero /proc parsing, one lookup each.
         gSigFromCache=true;
-        for(auto& s:tbl){
-            uintptr_t rva=cachedRvaFor(s.dst);
-            if(rva) *s.dst=gBase+rva;
-            else { ++gSigFailCount; *s.dst=0;
-                   RELEASE_LOG_ERROR("Failed to resolve hook target: %s",s.name);
-                   BC_LOG(ANDROID_LOG_ERROR,"WayTooManyBlocks","CACHE MISS: %s",s.name); }
+        const CachedRva* ctab = (gb==2)? kCachedRvas1270 : kCachedRvas12666;
+        const size_t ccnt = (gb==2)? (sizeof(kCachedRvas1270)/sizeof(CachedRva))
+                                   : (sizeof(kCachedRvas12666)/sizeof(CachedRva));
+        // Fill EVERY cache entry (not just the signature-table subset):
+        // pCreativeFinalize/pItemGetBlock/pBlockLookup have cache entries but
+        // no signatures, and were previously left null on exact-build paths.
+        for(size_t ci=0;ci<ccnt;ci++){
+            const CachedRva& c=ctab[ci];
+            if(c.rva) *c.dst=gBase+c.rva;
+            else if(c.dst==&pHashedCtor || c.dst==&pHashedGetStr || c.dst==&pBlockErrSink){
+                // Intentionally unresolved from the game image on this build
+                // (local HS48 implementations / diagnostics-only sink).
+                *c.dst=0;
+            }
+            else { ++gSigFailCount; *c.dst=0;
+                   RELEASE_LOG_ERROR("Failed to resolve hook target: dst=%llx",(unsigned long long)(uintptr_t)c.dst);
+                   BC_LOG(ANDROID_LOG_ERROR,"WayTooManyBlocks","CACHE MISS dst=%llx",(unsigned long long)(uintptr_t)c.dst); }
+        }
+        if(gb==2){
+            pHashedCtor=(uintptr_t)&localHashedCtor70;
+            pHashedGetStr=(uintptr_t)&localHashedGetStr70;
         }
     }else{
         // Different build: fall back to the original unique signature scans.
@@ -835,7 +972,7 @@ static void resolveNativeBackend(){
     { char b[192]; int n=snprintf(b,sizeof(b),"build-id=");
       for(int i=0;i<20 && n<170;i++) n+=snprintf(b+n,sizeof(b)-n,"%02x",gBuildIdOk?gBuildId[i]:0);
       snprintf(b+n,sizeof(b)-n," table=%s ms=%.1f fail=%d",
-        buildIdIsVerified()?"1.26.66":"scan",gSigScanMs,gSigFailCount);
+        gb==2?"1.26.70":(gb==1?"1.26.66":"scan"),gSigScanMs,gSigFailCount);
       RELEASE_LOG_INFO("%s",b); }
     BC_LOG(ANDROID_LOG_INFO,"WayTooManyBlocks",
         "sig-resolve mode=%s elapsed_ms=%.3f sigFail=%d",
@@ -1004,7 +1141,7 @@ static bool findRecipes(void* recipes,void** oursOut,void** vanillaOut,
     *oursOut=nullptr; *vanillaOut=nullptr; *ourNetId=0; *vanNetId=0;
     collectReadableMem();   // refresh heap mappings before walking
     if(!recipes || !readableMem((uintptr_t)recipes,0x100)) return false;
-    uintptr_t vtWant=gBase+off::SHAPED_RECIPE_VTABLE;
+    uintptr_t vtWant=gBase+gShapedRecipeVtable;
     // Hard iteration budget: the diagnostic walker must NEVER hang world load.
     // With ~4200 recipes and ~6400 map nodes, even an O(log n) readableMem is
     // fine, but a corrupt/garbage node chain could otherwise run for millions
@@ -1014,7 +1151,7 @@ static bool findRecipes(void* recipes,void** oursOut,void** vanillaOut,
         if(checks++>=kMaxChecks) return;
         if(!p || !readableMem((uintptr_t)p,0xf8)) return;
         uintptr_t vt=*(uintptr_t*)p;
-        if(vt!=vtWant && !(vt>=gBase+off::SHAPED_RECIPE_VTABLE_LO && vt<=gBase+off::SHAPED_RECIPE_VTABLE_HI)) return;
+        if(vt!=vtWant && !(vt>=gBase+gShapedRecipeVtableLo && vt<=gBase+gShapedRecipeVtableHi)) return;
         size_t len=0; const char* id=recipeIdPtr(p,&len);
         bool isOurs=id&&len==sizeof(MOD_BLOCK_FULL)-1&&readableMem((uintptr_t)id,len)&&std::memcmp(id,MOD_BLOCK_FULL,len)==0;
         int w=*(int*)((char*)p+0x30), h=*(int*)((char*)p+0x34);
@@ -1356,10 +1493,12 @@ using AssetLenFn   = int(*)(void*);
 using AssetLen64Fn = int64_t(*)(void*);
 using AssetSeek64Fn= int64_t(*)(void*,int64_t,int);
 using AssetCloseFn = void(*)(void*);
+using AssetOpenFd64Fn = int(*)(void*,int64_t*,int64_t*);
 static AssetOpenFn gOrigOpen=nullptr; static AssetReadFn gOrigRead=nullptr;
 static AssetLenFn gOrigLen=nullptr; static AssetLen64Fn gOrigLen64=nullptr;
 static AssetSeek64Fn gOrigSeek64=nullptr; static AssetCloseFn gOrigClose=nullptr;
-static void* gAssetHooks[6]={nullptr};
+static AssetOpenFd64Fn gOrigOpenFd64=nullptr;
+static void* gAssetHooks[7]={nullptr};
 
 static void brDiag(const char* op){
 #ifndef MOD_DEBUG_DIAG
@@ -1996,6 +2135,28 @@ static void assetCloseDetour(void* a){
     gVAActive.fetch_sub(1,std::memory_order_release);
     delete v;
 }
+// 1.26.70 asset code calls AAsset_openFileDescriptor64 on opened assets
+// (new import vs 1.26.66). For our virtual assets, serve the patched bytes
+// through an anonymous memfd so mmap-based readers work unchanged; for real
+// assets forward to the original PLT.
+static int assetOpenFd64Detour(void* a,int64_t* outStart,int64_t* outLen){
+    VirtualAsset* v=asVA(a);
+    if(!v) return gOrigOpenFd64 ? gOrigOpenFd64(a,outStart,outLen) : -1;
+    brDiag("openFd64");
+    int fd=(int)syscall(__NR_memfd_create,"wtmb_asset",0);
+    if(fd<0) return -1;
+    size_t total=v->size; const uint8_t* p=v->data;
+    while(total>0){
+        ssize_t w=write(fd,p,total);
+        if(w<0){ if(errno==EINTR) continue; close(fd); return -1; }
+        if(w==0){ close(fd); return -1; }
+        p+=w; total-=(size_t)w;
+    }
+    if(lseek(fd,0,SEEK_SET)<0){ close(fd); return -1; }
+    if(outStart) *outStart=0;
+    if(outLen) *outLen=(int64_t)v->size;
+    return fd;
+}
 
 // Json::Reader::parse overloads (statically linked in libminecraftpe.so)
 using ParseCStrFn  = bool(*)(void*,const char*,size_t,void*,bool);
@@ -2222,7 +2383,7 @@ using ItemInstInitFn=void(*)(void*,void*,int,int,void*,int);
 static bool validItemPtr(void* item){
     if(!item) return false;
     uintptr_t vt=*(uintptr_t*)item;
-    uintptr_t lo=gBase+off::DATA_REL_RO_LO, hi=gBase+off::DATA_REL_RO_HI;
+    uintptr_t lo=gBase+gDataRelRoLo, hi=gBase+gDataRelRoHi;
     return vt>=lo && vt<hi;
 }
 
@@ -2274,7 +2435,7 @@ static std::atomic<bool> gRecipeFastForward{false};
 // (diag: readable=0, SKIP -> recipe never registered). Up to 8 tags are copied
 // with the game's own string helpers into this static storage so the copy owns
 // its heap buffer and survives the vanilla caller's frame.
-static uint8_t gCraftingTagStorage[8][0x28];
+static uint8_t gCraftingTagStorage[8*0x30]; // flat; entry stride is per-build (0x28 on 1.26.66, 0x30 on 1.26.70)
 static void* gCraftingTagsVec[3]={nullptr,nullptr,nullptr};
 static void* gCraftingTagsOwned[1]={nullptr};   // non-null once deep-copied
 // Wrapper STACK args 0/1/2. The factory 0x10423290 dereferences stack0
@@ -2334,7 +2495,7 @@ static bool buildItemInstanceForName(const char* name,void* outInst){
     std::memset(outInst,0,0x80);
     ((void(*)(void*,void*,int,int,void*))pItemInstCtor)(outInst,regItem,1,0,nullptr);
     void* counter=*(void**)((char*)outInst+8);
-    return *(void**)outInst==(void*)(gBase+off::ITEMINSTANCE_VTABLE) &&
+    return *(void**)outInst==(void*)(gBase+gItemInstanceVtable) &&
            counter && *(void**)counter && validItemPtr(*(void**)counter) &&
            *(void**)((char*)outInst+24)!=nullptr &&
            *(unsigned char*)((char*)outInst+34)==1 && *(unsigned char*)((char*)outInst+35)==1;
@@ -2351,7 +2512,7 @@ static bool buildItemInstanceFor(size_t idx, void* outInst){
     using ItemInstCtorFn2=void(*)(void*,void*,int,int,void*);
     ((ItemInstCtorFn2)pItemInstCtor)(outInst,regItem,1,0,nullptr);
     void* counter=*(void**)((char*)outInst+8);
-    bool ok = *(void**)outInst==(void*)(gBase+off::ITEMINSTANCE_VTABLE) &&
+    bool ok = *(void**)outInst==(void*)(gBase+gItemInstanceVtable) &&
               counter && *(void**)counter && validItemPtr(*(void**)counter) &&
               *(void**)((char*)outInst+24)!=nullptr &&
               *(unsigned char*)((char*)outInst+34)==1 &&
@@ -2872,33 +3033,32 @@ static bool recipeWrapperDetour(void* x0,void* x1,void* x2,void* x3,void* x4,voi
     // Deep-copy the REAL craftingTags from this live vanilla call into OWNED
     // static memory. Capturing only the vector pointer (previous build) left a
     // stale stack pointer at deferred-replay time (diag: readable=0, SKIP) —
-    // the recipe never registered. Each tag is 0x28 bytes: +0 pointer, +8 a
-    // 24-byte NDK std::string. We rebuild the string with the game's own
-    // __init(const char*,len) then operator= from the live tag's string, so the
-    // copy owns its heap buffer and survives the caller's frame.
+    // the recipe never registered. Each tag is one HashedString (0x28 bytes
+    // on 1.26.66, 0x30 on 1.26.70): hash@+0, 24-byte string@+8. We deep-copy
+    // with the game's own HashedString copy ctor (pTagCopy) into owned static
+    // memory so the copy survives the caller's frame.
     if(x5 && !gCraftingTagsOwned[0]){
         uint8_t* cb=(uint8_t*)*(void**)x5;
         uint8_t* ce=(uint8_t*)*(void**)((char*)x5+8);
         size_t nbytes=(size_t)(ce-cb);
-        if(cb && ce && ce>cb && nbytes>=0x28 && nbytes<=0x28*8){
+        const size_t tagStride=gCraftingTagStride;
+        if(cb && ce && ce>cb && nbytes>=tagStride && nbytes<=tagStride*8 && (nbytes%tagStride)==0){
             collectReadableMem();   // populate heap/stack cache before validating
             if(readableMem((uintptr_t)cb,nbytes)){
-                // Call the GAME'S OWN tag copy constructor 0x134ef094(out,src).
-                // It does exactly what vanilla does: zeroes the 0x28-byte dest,
-                // deep-copies the 24-byte std::string at +8 via its real copy
-                // ctor 0xe831404, and copies the +0 pointer. Hand-rolling
-                // __init/operator= previously corrupted the string -> crash in
-                // recipe serialization (crash LR +0x104233ac). No guessing.
+                // Call the GAME'S OWN tag copy constructor (pTagCopy: 1.26.66
+                // 0x134ef094 / 1.26.70 HS48 copy ctor 0x13627174). It zeroes
+                // the dest, deep-copies the string at +8 and copies +0, so
+                // the copy owns its heap buffer and the source stays intact.
                 using TagCopyFn=void(*)(void*,const void*);
                 TagCopyFn tagCopy=(TagCopyFn)pTagCopy;
-                int ntags=(int)(nbytes/0x28);
+                int ntags=(int)(nbytes/tagStride);
                 for(int i=0;i<ntags;i++){
-                    uint8_t* src=cb+(size_t)i*0x28;
-                    uint8_t* dst=gCraftingTagStorage[i];
+                    uint8_t* src=cb+(size_t)i*tagStride;
+                    uint8_t* dst=gCraftingTagStorage+(size_t)i*tagStride;
                     tagCopy(dst,src);              // real game copy ctor, owns its string
                 }
-                gCraftingTagsVec[0]=gCraftingTagStorage[0];
-                gCraftingTagsVec[1]=gCraftingTagStorage[0]+(size_t)ntags*0x28;
+                gCraftingTagsVec[0]=gCraftingTagStorage;
+                gCraftingTagsVec[1]=gCraftingTagStorage+(size_t)ntags*tagStride;
                 gCraftingTagsVec[2]=gCraftingTagsVec[1];
                 gCraftingTagsOwned[0]=gCraftingTagsVec;  // mark captured
                 invStep("[WayTooManyBlocks] INV: deep-copied craftingTags ntags=%d begin=%llx end=%llx",
@@ -3475,10 +3635,12 @@ private:
                 if(pAssetSeek64){ gAssetHooks[4]=bcHook((void*)pAssetSeek64,(void*)&assetSeek64Detour,(void**)&apo); gOrigSeek64=(AssetSeek64Fn)apo; }
                 apo=nullptr;
                 if(pAssetClose){ gAssetHooks[5]=bcHook((void*)pAssetClose,(void*)&assetCloseDetour,(void**)&apo); gOrigClose=(AssetCloseFn)apo; }
+                apo=nullptr;
+                if(pAssetOpenFd64){ gAssetHooks[6]=bcHook((void*)pAssetOpenFd64,(void*)&assetOpenFd64Detour,(void**)&apo); gOrigOpenFd64=(AssetOpenFd64Fn)apo; }
                 char an[220];
-                snprintf(an,sizeof(an),"[BC] ASSET-HOOKS %d/6 build=%s",
+                snprintf(an,sizeof(an),"[BC] ASSET-HOOKS %d/7 build=%s",
                     (int)(!!gAssetHooks[0])+(int)(!!gAssetHooks[1])+(int)(!!gAssetHooks[2])+
-                    (int)(!!gAssetHooks[3])+(int)(!!gAssetHooks[4])+(int)(!!gAssetHooks[5]),kBuildFingerprint);
+                    (int)(!!gAssetHooks[3])+(int)(!!gAssetHooks[4])+(int)(!!gAssetHooks[5])+(int)(!!gAssetHooks[6]),kBuildFingerprint);
                 diagNote(an);
                 installResourcePack();
                 return;
@@ -3549,22 +3711,51 @@ private:
     // exactly like vanilla cobblestone_wall.  The drop path reads +0xc8 for
     // lookup, but +0xe8 is part of the vanilla block identity and was zero.
     static void ensureWallE8(void* blk){
-        if(!blk || !buildIdIsVerified() || !readableMem((uintptr_t)blk+0xc8,0x38)) return;
-        uint64_t sz=*(uint64_t*)((char*)blk+0xf8);
-        if(sz!=0) return;
-        ((void(*)(void*,void*))(gBase+0x134ef038ULL))((char*)blk+0xe8,(char*)blk+0xc8);
+        if(!blk) return;
+        const int gb=currentGameBuild();
+        if(gb==1){
+            if(!buildIdIsVerified() || !readableMem((uintptr_t)blk+0xc8,0x38)) return;
+            uint64_t sz=*(uint64_t*)((char*)blk+0xf8);
+            if(sz!=0) return;
+            ((void(*)(void*,void*))(gBase+0x134ef038ULL))((char*)blk+0xe8,(char*)blk+0xc8);
+        }else if(gb==2){
+            if(!readableMem((uintptr_t)blk+gWallHSNameOff,0x48)) return;
+            uint64_t sz=*(uint64_t*)((char*)blk+gWallHS2Off+0x10);
+            if(sz!=0) return;
+            ((void(*)(void*,void*))(gBase+gHS2CopyRva))((char*)blk+gWallHS2Off,(char*)blk+gWallHSNameOff);
+        }
+    }
+    // Write the wall flag byte (1.26.66 BlockLegacy+0x135 = 0x05, proven by
+    // runtime probe of vanilla cobblestone_wall; 1.26.70 BlockLegacy+0x145,
+    // whose vanilla value is copied from the captured vanilla wall block so
+    // it tracks the new setter bit assignment, falling back to the setter).
+    static void writeWallFlagByte(void* blk){
+        if(!blk) return;
+        if(currentGameBuild()==2){
+            if(gVanillaWallBlock && wallPtrOk(gVanillaWallBlock) &&
+               readableMem((uintptr_t)gVanillaWallBlock+gWallFlagByteOff,1)){
+                *(unsigned char*)((char*)blk+gWallFlagByteOff)=
+                    *(unsigned char*)((char*)gVanillaWallBlock+gWallFlagByteOff);
+            }else if(gSetWallFlag135Fn){
+                gSetWallFlag135Fn(blk);
+            }
+            return;
+        }
+        *(unsigned char*)((char*)blk+0x135)=0x05;
     }
     // Proven vanilla loot binder (0x90733b4): looks the registered BlockLegacy
     // up by name and attaches loot_tables/blocks/<bare>.json to +0x2e0.
     // Idempotent; no code pointers or guessed object layout.
     static void attachWallLoot(void* blk){
         if(!blk || !pAssignLootByName || !gBase || !gBuildIdOk) return;
-        if(std::memcmp(gBuildId,kVerifiedBuildId,20)!=0) return;
+        const int gb=currentGameBuild();
+        if(gb==0) return;
+        if(gb==1 && std::memcmp(gBuildId,kVerifiedBuildId,20)!=0) return;
         struct EmptyLootPath { void* vtbl; void* inner; };
         EmptyLootPath lp;
-        lp.vtbl=(void*)(gBase+0x137e44e8u); lp.inner=nullptr;
+        lp.vtbl=(void*)(gBase+gLootPathVtable); lp.inner=nullptr;
         typedef void (*AssignLootFn)(const void*,void*);
-        ((AssignLootFn)pAssignLootByName)((const void*)((char*)blk+0xc8), &lp);
+        ((AssignLootFn)pAssignLootByName)((const void*)((char*)blk+gWallHSNameOff), &lp);
     }
     static bool isOurWallName(const void* name){
         if(!name) return false;
@@ -3573,23 +3764,39 @@ private:
         if(wallIsColonyName(nm)) return false;   // 5 colony BP blocks are NOT native walls
         return nm.size()>=5 && nm.compare(nm.size()-5,5,"_wall")==0;
     }
-    static void blockLegacyCtorDetour(void* self,const void* name,int id,const void* mat){
-        if(name){
-            const std::string& nm=*(const std::string*)name;
+    // 1.26.66 BlockLegacy ctor: (this, const std::string& name, int id, Material* mat)
+    // 1.26.70 BlockLegacy ctor: (this, const char* nameData, size_t nameLen, int id, Material* mat)
+    // (verified in the 1.26.70 prologue: name decoded from x1/x2, material read from x4).
+    // WallBlockCtor keeps the 1.26.66 form on both builds (std::string* in x1).
+    static void blockLegacyCtorDetour(void* self,const void* a1,uintptr_t a2,uintptr_t a3,const void* a4){
+        const int gb=currentGameBuild();
+        const void* mat; int id;
+        std::string nameStorage;
+        const std::string* nameStr=nullptr;
+        if(gb==2){
+            mat=a4; id=(int)a3;
+            if(a1 && a2 && a2<=4096) nameStorage.assign((const char*)a1,(size_t)a2);
+            nameStr=&nameStorage;
+        }else{
+            mat=(const void*)a3; id=(int)a2;
+            nameStr=(const std::string*)a1;
+        }
+        if(nameStr){
+            const std::string& nm=*nameStr;
             if(!gVanillaWallBlock && (nm=="minecraft:cobblestone_wall" || nm=="cobblestone_wall"))
                 gVanillaWallBlock=self;
             if(!gVanillaCubeBlock && (nm=="minecraft:cobblestone" || nm=="cobblestone"))
                 gVanillaCubeBlock=self;
         }
-        if(!gInWallCtor && (gRedirectToWallCtor || isOurWallName(name))){
+        if(!gInWallCtor && (gRedirectToWallCtor || (nameStr && isOurWallName(nameStr)))){
             gRedirectToWallCtor=false;
             gInWallCtor=true;   // WallBlock's inner base-ctor call has the SAME name
-            if(pWallBlockCtor) ((WallBlockCtorFn)pWallBlockCtor)(self,name,id,mat);
+            if(pWallBlockCtor) ((WallBlockCtorFn)pWallBlockCtor)(self,nameStr,id,mat);
             gInWallCtor=false;
             // r8: add the 5 wall states HERE, before registerBlock inserts the
             // block and before any permutation build. r7b proved the crash is
             // not addState (no wall diag was ever created).
-            if(((FinalMod*)gInstance)->applyWallStates(self,name?((const std::string*)name)->c_str():nullptr)){
+            if(((FinalMod*)gInstance)->applyWallStates(self,nameStr?nameStr->c_str():nullptr)){
 #ifdef MOD_WALL_DIAG
                 wallDiag("WALL_CTOR_STATES blk=%p a0=%x a4=%x perms=%zu",
                     self,*(unsigned*)((char*)self+0x1a0),*(unsigned*)((char*)self+0x1a4),
@@ -3600,7 +3807,14 @@ private:
             }
             return;
         }
-        if(gOrigBlockLegacyCtor) gOrigBlockLegacyCtor(self,name,id,mat);
+        if(gOrigBlockLegacyCtor){
+            if(gb==2){
+                using Orig70Fn=void(*)(void*,const char*,size_t,int,const void*);
+                ((Orig70Fn)gOrigBlockLegacyCtor)(self,(const char*)a1,(size_t)a2,id,mat);
+            }else{
+                gOrigBlockLegacyCtor(self,a1,id,mat);
+            }
+        }
     }
 
     // Data-driven BlockGraphics patch: no guessed offsets.
@@ -3637,13 +3851,13 @@ private:
         if(!gItemRegistryForRecipe) return nullptr;
         int id=-1; void* it=registryGetItem(nm,&id);
         if(!wallPtrOk(it)) return nullptr;
-        void* blk=*(void**)((char*)it+0x138);
+        void* blk=*(void**)((char*)it+gItemBlockPtrOff);
         return wallPtrOk(blk)?blk:nullptr;
     }
     static bool wallNameEq(const void* legacyA,const void* legacyB){
         if(!legacyA || !legacyB || !pHashedGetStr) return false;
         auto get=[&](const void* l)->std::string{
-            const void* sp=((HashGetStr)pHashedGetStr)((void*)((const char*)l+0xc8));
+            const void* sp=((HashGetStr)pHashedGetStr)((void*)((const char*)l+gWallHSNameOff));
             if(!sp) return std::string();
             const unsigned char* b=(const unsigned char*)sp;
             if(b[0]&1){
@@ -3671,7 +3885,7 @@ private:
     // Block+0x68 is its BlockLegacy* (proven by 0xab05afc..0xab05b1c).
     void* graphicsFromBlock(void* blk){
         if(!wallPtrOk(blk)) return nullptr;
-        uintptr_t V=gBase?gBase+0x14094fd8ULL:0ULL;
+        uintptr_t V=gBase?gBase+gBlockGraphicsVec:0ULL;
         if(!V || !readableMem(V,24)) return nullptr;
         void** b=*(void***)V; void** e=*(void***)(V+8);
         if(!wallPtrOk(b) || !e || e<b || (uintptr_t)(e-b)>0x200000) return nullptr;
@@ -3834,11 +4048,12 @@ private:
     // says 9 bits, and the palette then indexes a missing Block* -> SIGSEGV.
     bool applyWallFlagsOnly(void* blk){
         if(!blk) return false;
-        const bool verified=buildIdIsVerified();
+        const int gb=currentGameBuild();
+        const bool verified=(gb!=0);
         OneBoolFn set130=gSetWallOpaqueFn;
-        if(!set130 && verified) set130=(OneBoolFn)(gBase+0x10926a0c);
+        if(!set130 && verified) set130=(OneBoolFn)(gBase+(gb==2?0x102925f0ULL:0x10926a0cULL));
         OneArgFn set135=gSetWallFlag135Fn;
-        if(!set135 && verified) set135=(OneArgFn)(gBase+0x10926798);
+        if(!set135 && verified) set135=(OneArgFn)(gBase+(gb==2?0x1029238cULL:0x10926798ULL));
 #ifdef MOD_WALL_DIAG
         wallDiag("WALL_FLAGS_PTRS blk=%p verified=%d set130=%p set135=%p",
             blk,(int)verified,(void*)set130,(void*)set135);
@@ -3858,7 +4073,7 @@ private:
         // full-block/opaque bit (vanilla wall is 0x05). The engine overwrites
         // this after the ctor, so enforce it again post-registration and at
         // the post-parse finalizer (fixWallLegacyFlags).
-        *(unsigned char*)((char*)blk+0x135)=0x05;
+        writeWallFlagByte(blk);
 #ifdef MOD_WALL_DIAG
         wallDiag("SET135_DONE blk=%p b135=%x b138=%08x",
             blk,*(unsigned char*)((char*)blk+0x135),*(unsigned*)((char*)blk+0x138));
@@ -3873,14 +4088,15 @@ private:
 
     bool applyWallStates(void* blk,const char* kWallShortIdx=nullptr){
         if(!blk) return false;
-        const bool verified=buildIdIsVerified();
+        const int gb=currentGameBuild();
+        const bool verified=(gb!=0);
         uintptr_t base=gBase;
         AddStateFn add=gAddStateFn;
-        if(!add && verified) add=(AddStateFn)(base+0x10925edc);
+        if(!add && verified) add=(AddStateFn)(base+(gb==2?0x10291afcULL:0x10925edcULL));
         OneBoolFn set130=gSetWallOpaqueFn;
-        if(!set130 && verified) set130=(OneBoolFn)(base+0x10926a0c);
+        if(!set130 && verified) set130=(OneBoolFn)(base+(gb==2?0x102925f0ULL:0x10926a0cULL));
         OneArgFn set135=gSetWallFlag135Fn;
-        if(!set135 && verified) set135=(OneArgFn)(base+0x10926798);
+        if(!set135 && verified) set135=(OneArgFn)(base+(gb==2?0x1029238cULL:0x10926798ULL));
 #ifdef MOD_WALL_DIAG
         wallDiag("WALL_STATE_PTRS blk=%p base=%p verified=%d add=%p set130=%p set135=%p "
                  "s0=%p s1=%p s2=%p s3=%p s4=%p",
@@ -3935,21 +4151,21 @@ private:
         // permutations.  Hardness/blast come from the SAME profile that
         // generated the wall BP JSON, so each wall matches its cube/stair/slab.
         int wi=wallIndexByName(kWallShortIdx);
-        if(buildIdIsVerified()){
+        if(currentGameBuild()!=0){
             float hard = wi>=0 ? kWallHardness[wi] : 1.5f;
             float res  = wi>=0 ? kWallBlast[wi]    : 6.0f;
             alignas(16) unsigned char comp[0x40]{};
-            ((void(*)(void*,float))(gBase+0x10e97830ULL))(comp,hard);
-            ((void(*)(void*,void*))(gBase+0x10926a48ULL))(blk,comp);
-            ((void(*)(void*,float))(gBase+0x10e974d4ULL))(comp,res);
-            ((void(*)(void*,void*))(gBase+0x10926a48ULL))(blk,comp);
+            ((void(*)(void*,float))(gBase+gHardCtorRva))(comp,hard);
+            ((void(*)(void*,void*))(gBase+gAddCompRva))(blk,comp);
+            ((void(*)(void*,float))(gBase+gBlastCtorRva))(comp,res);
+            ((void(*)(void*,void*))(gBase+gAddCompRva))(blk,comp);
             if(pHashedCtor){
                 const char* tags[2]={wi>=0?kWallToolTag[wi]:nullptr,
                                      wi>=0?kWallTierTag[wi]:nullptr};
                 for(int ti=0;ti<2;ti++) if(tags[ti]){
                     alignas(16) unsigned char tagBuf[0x30]{};
                     ((HashCtor)pHashedCtor)(tagBuf,std::string(tags[ti]));
-                    ((void*(*)(void*,void*))(gBase+0x10927990ULL))(blk,(void*)tagBuf);
+                    ((void*(*)(void*,void*))(gBase+gAddTagRva))(blk,(void*)tagBuf);
                 }
             }
 #ifdef MOD_WALL_DIAG
@@ -4003,7 +4219,7 @@ private:
         for(int k=0;k<kWallCount;k++){
             void* b=gNativeWallBlocks[k];
             if(!b) continue;
-            *(unsigned char*)((char*)b+0x135)=0x05;
+            writeWallFlagByte(b);
             ++n;
         }
 #ifdef MOD_WALL_DIAG
@@ -4049,7 +4265,7 @@ private:
         fixWallLegacyFlags(tag);
         collectReadableMem();
         int created=0;   // r12: never call the mutating 0xab059dc
-        uintptr_t V=gBase?gBase+0x14094fd8ULL:0ULL;
+        uintptr_t V=gBase?gBase+gBlockGraphicsVec:0ULL;
         void** vb=nullptr; void** ve=nullptr; size_t vc=0;
         if(V && readableMem(V,24)){
             vb=*(void***)V; ve=*(void***)(V+8);
@@ -4105,10 +4321,11 @@ private:
     // default Block* (BlockLegacy+0x200) when the name lookup missed.
     int ensureWallGraphics(){
         int made=0;
-        const bool verified=buildIdIsVerified();
+        const int gb=currentGameBuild();
+        const bool verified=(gb!=0);
         BlockGraphicsCreateFn create=gOrigBlockGraphicsCreate;
         if(!create && pBlockGraphicsGet) create=(BlockGraphicsCreateFn)pBlockGraphicsGet;
-        if(!create && verified) create=(BlockGraphicsCreateFn)(gBase+0xab059dc);
+        if(!create && verified) create=(BlockGraphicsCreateFn)(gBase+(gb==2?0x9fd9da0ULL:0xab059dcULL));
         if(!create) return 0;
         collectReadableMem();
         for(int k=0;k<kWallCount;k++){
@@ -4119,7 +4336,7 @@ private:
                 // PROVEN ABI: 0xab059dc takes a HashedString* (e830500 ->
                 // pHashedGetStr 0x134ef5bc) and w1 = default BlockShape.
                 // BlockLegacy+0xc8 is the block name HashedString by value.
-                g=create((void*)((char*)blk+0xc8),32);
+                g=create((void*)((char*)blk+gWallHSNameOff),32);
                 if(!g) continue;
                 if(!*(void**)((char*)g+8)){
                     void* def=*(void**)((char*)blk+0x200);
@@ -4186,21 +4403,21 @@ private:
             if(blk){
                 gNativeWallBlocks[k]=blk; gNativeWallIds[k]=id;
                 made++;
-                *(unsigned char*)((char*)blk+0x135)=0x05;
-                if(buildIdIsVerified()){
+                writeWallFlagByte(blk);
+                if(currentGameBuild()!=0){
                     float hard=kWallHardness[k];
                     float res =kWallBlast[k];
                     alignas(16) unsigned char comp[0x40]{};
-                    ((void(*)(void*,float))(gBase+0x10e97830ULL))(comp,hard);
-                    ((void(*)(void*,void*))(gBase+0x10926a48ULL))(blk,comp);
-                    ((void(*)(void*,float))(gBase+0x10e974d4ULL))(comp,res);
-                    ((void(*)(void*,void*))(gBase+0x10926a48ULL))(blk,comp);
+                    ((void(*)(void*,float))(gBase+gHardCtorRva))(comp,hard);
+                    ((void(*)(void*,void*))(gBase+gAddCompRva))(blk,comp);
+                    ((void(*)(void*,float))(gBase+gBlastCtorRva))(comp,res);
+                    ((void(*)(void*,void*))(gBase+gAddCompRva))(blk,comp);
                     if(pHashedCtor){
                         const char* tags[2]={kWallToolTag[k],kWallTierTag[k]};
                         for(int ti=0;ti<2;ti++) if(tags[ti]){
                             alignas(16) unsigned char tagBuf[0x30]{};
                             ((HashCtor)pHashedCtor)(tagBuf,std::string(tags[ti]));
-                            ((void*(*)(void*,void*))(gBase+0x10927990ULL))(blk,(void*)tagBuf);
+                            ((void*(*)(void*,void*))(gBase+gAddTagRva))(blk,(void*)tagBuf);
                         }
                     }
 #ifdef MOD_WALL_DIAG
@@ -4238,7 +4455,7 @@ private:
             int printed=0, diffCount=0;
             for(size_t off=0;off<0x3a8;off+=4){
               // skip identity / pointers / hashed name region
-              if(off==0 || (off>=0xc8 && off<0xf8) || (off>=0x2e0 && off<0x300)) continue;
+              if(off==0 || (off>=gWallHSNameOff && off<gWallHSNameOff+0x48) || (off>=0x2e0 && off<0x300)) continue;
               uint32_t a,b; std::memcpy(&a,van+off,4); std::memcpy(&b,our+off,4);
               if(a!=b){ ++diffCount;
                 if(printed<24){ RELEASE_LOG_INFO("wall diff +0x%03x vanilla=0x%08x ours=0x%08x",
@@ -4260,15 +4477,15 @@ private:
             void* blk=gNativeWallBlocks[k];
             if(!blk || gNativeWallItems[k]) continue;
             if(gNativeWallCbs[k]){ made++; continue; }
-            void* mem=malloc(0x1d0+16);
+            void* mem=malloc(gItemAllocSize+16);
             if(!mem) continue;
             mem=(void*)(((uintptr_t)mem+15)&~15UL);
-            std::memset(mem,0,0x1d0);
+            std::memset(mem,0,gItemAllocSize);
             std::string gameName(kWallFullId[k]);
             alignas(16) unsigned char hsBuf[0x30]{};
             ((HashCtor)pHashedCtor)(hsBuf,gameName);
             void* nameStr=((HashGetStr)pHashedGetStr)(hsBuf);
-            char* hptr=(char*)blk+0xc8;   // BlockLegacy+0xc8: HashedString BY VALUE
+            char* hptr=(char*)blk+gWallHSNameOff;   // BlockLegacy name HashedString BY VALUE
             if(!nameStr || !readableMem((uintptr_t)blk,0x110)) continue;
             ((BlockItemCtor)pBlockItemCtor)(mem,nameStr,(short)gNativeWallIds[k],hptr);
             void* item=mem;
@@ -4355,9 +4572,9 @@ static void applyTransparencyFlags(void* blk,const char* nm){
     bool glass = std::strstr(nm,"glass")!=nullptr;
     bool grate = std::strstr(nm,"grate")!=nullptr;
     if(!glass && !grate) return;
-    *(unsigned char*)((char*)blk+0x132)=0x03;
+    *(unsigned char*)((char*)blk+gTransparentOff1)=0x03;
     bool tinted = std::strstr(nm,"tinted_glass")!=nullptr;
-    *(unsigned char*)((char*)blk+0x136)=tinted?0x0f:0x00;
+    *(unsigned char*)((char*)blk+gTransparentOff2)=tinted?0x0f:0x00;
     // Verified 1.26.66 runtime flag bytes at BlockLegacy+0x150:
     //   copper_grate : 01 00 15 00 00 00 01 00
     //   tinted_glass : 01 00 11 00 00 00 01 00
@@ -4366,7 +4583,7 @@ static void applyTransparencyFlags(void* blk,const char* nm){
     static const unsigned char tintedFlags[8]={1,0,0x11,0,0,0,1,0};
     static const unsigned char zeroFlags[8]={0,0,0,0,0,0,0,0};
     const unsigned char* f = grate?grateFlags : (tinted?tintedFlags:zeroFlags);
-    std::memcpy((char*)blk+0x150,f,8);
+    std::memcpy((char*)blk+gTransparencyOff3,f,8);
 }
 
     void registerMod(void* liveReg,void* liveMat){
@@ -4397,13 +4614,11 @@ static void applyTransparencyFlags(void* blk,const char* nm){
             // Block name HashedString lives at BlockLegacy+0xc8; loot table
             // loot_tables/blocks/<bare>.json is injected in RAM. Pure data
             // attach, idempotent, no callbacks. Silent (no per-block spam).
-            if(pAssignLootByName && gBase && gBuildIdOk &&
-               std::memcmp(gBuildId,kVerifiedBuildId,20)==0){
+            if(pAssignLootByName && gBase && currentGameBuild()!=0){
                 struct EmptyLootPath { void* vtbl; void* inner; } lp;
-                // vtable RVA documented for verified build-id; gated on exact match
-                lp.vtbl=(void*)(gBase + 0x137e44e8u); lp.inner=nullptr;
+                lp.vtbl=(void*)(gBase + gLootPathVtable); lp.inner=nullptr;
                 typedef void (*AssignLootFn)(const void* name, void* pathObj);
-                ((AssignLootFn)pAssignLootByName)((const void*)((char*)blk+0xc8), &lp);
+                ((AssignLootFn)pAssignLootByName)((const void*)((char*)blk+gWallHSNameOff), &lp);
 #ifdef MOD_DEBUG_DIAG
                 static bool sNativeLootLogged=false;
                 if(!sNativeLootLogged){ sNativeLootLogged=true;
@@ -4442,15 +4657,15 @@ static void applyTransparencyFlags(void* blk,const char* nm){
             // BlockLegacy+0xc8 embeds a HashedString BY VALUE: its first 8
             // bytes are the hash (not a pointer). Pass the ADDRESS, as the
             // working 1-block build and vanilla caller 0x103b9484 do.
-            char* hptr=(char*)blk+0xc8;
+            char* hptr=(char*)blk+gWallHSNameOff;
             if(!readableMem((uintptr_t)blk,0x110)){
                 char b[200]; snprintf(b,sizeof(b),"[BC] REG-ITEM SKIP idx=%d id=%d name=%s unreadable block",
                     i,gSmbIds[i],cname); diagNote(b); continue;
             }
-            void* mem=malloc(0x1d0+16);
+            void* mem=malloc(gItemAllocSize+16);
             if(!mem) continue;
             mem=(void*)(((uintptr_t)mem+15)&~15UL);
-            std::memset(mem,0,0x1d0);
+            std::memset(mem,0,gItemAllocSize);
             // x1 of BlockItemCtor is `std::string const*`, NOT const char*.
             // Vanilla caller 0x103b9450 builds a HashedString, then passes
             // HashedGetStr(hs) (pointer to its embedded std::string). Passing a

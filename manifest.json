@@ -2,7 +2,7 @@
   "type": "preload-native",
   "name": "Way Too Many Blocks",
   "author": "no_lyf",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "entry": "libfinal_mod.so",
   "minecraft_versions": [
     "1.26.*",
